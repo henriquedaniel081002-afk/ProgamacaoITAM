@@ -1388,7 +1388,7 @@ export default function App() {
     }
   };
 
-  const handleEditDirectStep = (step: OPStep) => {
+  const handleEditDirectDate = (step: OPStep) => {
     const date = window.prompt('Data programada (AAAA-MM-DD)', step.usedDate);
     if (date === null) return;
     const cleanDate = date.trim();
@@ -1397,15 +1397,8 @@ export default function App() {
       setErrorInfo('Informe uma data válida no formato AAAA-MM-DD.');
       return;
     }
-    const qtyInput = window.prompt('Quantidade programada', String(step.qtd_mf));
-    if (qtyInput === null) return;
-    const qty = Number(qtyInput.trim().replace(',', '.'));
-    if (!qtyInput.trim() || !Number.isFinite(qty) || qty < 0) {
-      setErrorInfo('Informe uma quantidade válida, maior ou igual a zero.');
-      return;
-    }
     const updated = calculatedSteps.map(item => item.id === step.id
-      ? { ...item, manualDate: cleanDate, usedDate: cleanDate, qtd_mf: qty }
+      ? { ...item, manualDate: cleanDate, usedDate: cleanDate }
       : item);
     setCalculatedSteps(updated);
     setSeriesRows([]);
@@ -1973,7 +1966,7 @@ const rowVisualInfo = useMemo(() => {
 
       {isDirectProgramming && (
         <div role="status" className="border-b border-brand-border bg-brand-surface px-4 py-2 text-xs text-brand-soft">
-          {directImportFeedback || 'Programação pronta importada • datas do Excel preservadas. Use Editar na linha para ajustar data e quantidade.'}
+          {directImportFeedback || 'Programação pronta importada • datas do Excel preservadas. Clique na data para ajustá-la.'}
         </div>
       )}
 
@@ -2538,7 +2531,11 @@ const rowVisualInfo = useMemo(() => {
                         </td>
                         <td>
                           <div className="flex items-center gap-3">
-                            <span className="rounded-lg border border-brand-accent/25 bg-brand-accent/10 px-3 py-1.5 font-mono text-sm font-bold text-white">{formattedDate}</span>
+                            {isDirectProgramming ? (
+                              <button type="button" tabIndex={-1} onClick={() => handleEditDirectDate(step)} title="Clique para editar a data" aria-label={`Editar data ${formattedDate}`} className="rounded-lg border border-brand-accent/25 bg-brand-accent/10 px-3 py-1.5 font-mono text-sm font-bold text-white hover:border-brand-accent">{formattedDate}</button>
+                            ) : (
+                              <span className="rounded-lg border border-brand-accent/25 bg-brand-accent/10 px-3 py-1.5 font-mono text-sm font-bold text-white">{formattedDate}</span>
+                            )}
                             <button
                               type="button"
                               onClick={() => copyValue(formattedDate, 'DATA', rowKey)}
@@ -2552,7 +2549,6 @@ const rowVisualInfo = useMemo(() => {
                         </td>
                         <td>
                           <span className="font-mono text-sm font-bold text-white">{step.qtd_mf}</span>
-                          {isDirectProgramming && <button type="button" onClick={() => handleEditDirectStep(step)} className="ml-2 text-xs text-brand-accent underline" title="Editar data e quantidade">Editar</button>}
                         </td>
                         <td className="text-[13px] font-medium text-white">
                           <div className="flex flex-col gap-1">
