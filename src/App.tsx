@@ -260,13 +260,13 @@ export default function App() {
   );
   const [opStatusImportFeedback, setOpStatusImportFeedback] = useState<OpStatusImportFeedback | null>(null);
   const [rawOPs, setRawOPs] = useState<RawOP[]>(() => readStorage(STORAGE_KEYS.rawOPs, []));
-  const [calculatedSteps, setCalculatedSteps] = useState<OPStep[]>(() =>
-    applyOptionalStepsConfig(
-      readStorage<OPStep[]>(STORAGE_KEYS.calculatedSteps, [])
-        .filter(step => shouldIncludeProductionStep(step.linha, step.stepName)),
-      optionalStepsConfig
-    )
-  );
+  const [calculatedSteps, setCalculatedSteps] = useState<OPStep[]>(() => {
+    const saved = readStorage<OPStep[]>(STORAGE_KEYS.calculatedSteps, []);
+    return saved.some(step => step.id.startsWith('direta:'))
+      ? saved
+      : applyOptionalStepsConfig(saved.filter(step => shouldIncludeProductionStep(step.linha, step.stepName)), optionalStepsConfig);
+  });
+  const isDirectProgramming = calculatedSteps.some(step => step.id.startsWith('direta:'));
   const [isCalendarOpen, setIsCalendarOpen] = useState(false);
   const [isTestModalOpen, setIsTestModalOpen] = useState(false);
   const [testMfDate, setTestMfDate] = useState('');
@@ -303,6 +303,8 @@ export default function App() {
   const [seriesValidationSelection, setSeriesValidationSelection] = useState<SeriesValidationSelection>({ ordem: true, tanque: true, ferragem: true, nucleo: true });
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const directFileInputRef = useRef<HTMLInputElement>(null);
+  const [directImportFeedback, setDirectImportFeedback] = useState('');
   const opStatusFileInputRef = useRef<HTMLInputElement>(null);
   const validationFileInputRef = useRef<HTMLInputElement>(null);
   const seriesFileInputRef = useRef<HTMLInputElement>(null);
@@ -485,8 +487,18 @@ export default function App() {
       return;
     }
 
+    const direct = stepsForValidation.some(step => step.id.startsWith('direta:'));
     const panelMap = new Map<string, OPStep>();
-    stepsForValidation.forEach(step => panelMap.set(getValidationKey(step.op, step.usedDate, step.stepName), step));
+    const directCounts = new Map<string, number>();
+    stepsForValidation.forEach(step => {
+      const key = getValidationKey(step.op, step.usedDate, step.stepName);
+      const previous = panelMap.get(key);
+      panelMap.set(key, direct && previous ? { ...previous, qtd_mf: previous.qtd_mf + step.qtd_mf } : step);
+      directCounts.set(key, (directCounts.get(key) || 0) + 1);
+    });
+    if (direct) {
+      systemRows = systemRows.filter(row => normalizeText(row.linha) !== 'TRIC' && normalizeSectorName(row.setor) !== 'Pintura Ferragem');
+    }
 
     const systemMap = new Map<string, SankhyaProgramRow[]>();
     const systemByOpSector = new Map<string, SankhyaProgramRow[]>();
@@ -547,7 +559,7 @@ export default function App() {
 
     const results: ValidationResult[] = [];
 
-    stepsForValidation.forEach(panelStep => {
+    (direct ? Array.from(panelMap.values()) : stepsForValidation).forEach(panelStep => {
       const exactKey = getValidationKey(panelStep.op, panelStep.usedDate, panelStep.stepName);
       const exactMatches = systemMap.get(exactKey) || [];
       const qtdPainel = normalizeQty(panelStep.qtd_mf);
@@ -557,7 +569,11 @@ export default function App() {
 
       const exactQtyMatches = exactMatches.filter(match => normalizeQty(match.qtd) === qtdPainel);
 
-      if (exactQtyMatches.length === 1) {
+      if (direct && (directCounts.get(exactKey) || 0) > 1 && exactMatches.length > 0) {
+        const total = normalizeQty(exactMatches.reduce((sum, row) => sum + row.qtd, 0));
+        const match = exactMatches[0];
+        results.push({ status: total === qtdPainel ? 'OK' : 'Quantidade divergente', op: panelStep.op, dataPainel: panelStep.usedDate, dataSistema: match.data, setor: panelStep.stepName, qtdPainel: panelStep.qtd_mf, qtdSistema: total, linhaPainel: panelStep.linha, linhaSistema: match.linha, observacao: 'Conferência da soma dos registros da mesma OP, data e setor. Painel: ' + qtdPainel + '; Sankhya: ' + total + '.' });
+      } else if (exactQtyMatches.length === 1) {
         const match = exactQtyMatches[0];
         results.push({ status: 'OK', op: panelStep.op, dataPainel: panelStep.usedDate, dataSistema: match.data, setor: panelStep.stepName, qtdPainel: panelStep.qtd_mf, qtdSistema: match.qtd, linhaPainel: panelStep.linha, linhaSistema: match.linha, observacao: 'Programação encontrada corretamente no Sankhya, incluindo data e quantidade.' });
       } else if (exactQtyMatches.length > 1) {
@@ -1295,6 +1311,109 @@ export default function App() {
     }
   };
 
+  const handleDirectFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setErrorInfo(null);
+    setDirectImportFeedback('');
+    try {
+      const wb = XLSX.read(await file.arrayBuffer(), { type: 'array', cellDates: false });
+      const aliases = [['Data'], ['Setor'], ['OP'], ['Linha'], ['Programado']];
+      const sheets = wb.SheetNames.map(name => ({
+        name,
+        rows: XLSX.utils.sheet_to_json<any[]>(wb.Sheets[name], { header: 1, defval: '', raw: true }),
+      }));
+      const sheet = sheets.find(item => findHeaderRowIndex(item.rows, aliases) >= 0);
+      if (!sheet) throw new Error('O arquivo precisa conter as colunas Data, Setor, OP, Linha e Programado.');
+      const headerIndex = findHeaderRowIndex(sheet.rows, aliases);
+      const headers = sheet.rows[headerIndex];
+      const sectorMap: Record<string, string> = {
+        ATCHAPA: 'Bobinagem AT', ATMON: 'Bobinagem AT', ATTRI: 'Bobinagem AT',
+        BTCHAPA: 'Bobinagem BT', BTMON: 'Bobinagem BT', BTTRI: 'Bobinagem BT',
+        ESTAMPARIA: 'Estamparia', ISOLANTE: 'Isolante',
+        MFMON: 'Montagem Final', MFTRI: 'Montagem Final',
+        MONTNUCLEOEMPILHADO: 'Montagem Núcleo', MONTNUCLEOJENCORE: 'Montagem Núcleo',
+        MPAMON: 'MPA', MPATRI: 'MPA',
+        NUCLEOEMPILHADO: 'Corte Núcleo', NUCLEOJENCORE: 'Corte Núcleo',
+        PINTURA: 'Pintura Tanque', SOLDA: 'Solda Tanque',
+        FERRAGEM: 'Ferragem',
+      };
+      const steps: OPStep[] = [];
+      let ignored = 0;
+      let ferragem = 0;
+      sheet.rows.slice(headerIndex + 1).forEach((row, index) => {
+        const [dateValue, sectorValue, opValue, lineValue, qtyValue] = aliases.map(group => getCellFromRowArray(headers, row, group));
+        if ([dateValue, sectorValue, opValue, lineValue, qtyValue].every(value => String(value ?? '').trim() === '')) return;
+        const line = String(lineValue ?? '').trim().toUpperCase();
+        const normalizedSector = normalizeText(sectorValue);
+        if (normalizeText(line) === 'TRIC' || normalizedSector === 'PINTURAFERRAGEM' || normalizedSector === 'FERRAGEM') {
+          ignored++;
+          return;
+        }
+        const rowNumber = headerIndex + index + 2;
+        const op = normalizeOp(opValue);
+        const sector = sectorMap[normalizedSector];
+        const parsed = typeof dateValue === 'number'
+          ? XLSX.SSF.parse_date_code(dateValue, { date1904: !!wb.Workbook?.WBProps?.date1904 })
+          : null;
+        const date = parsed
+          ? [String(parsed.y).padStart(4, '0'), String(parsed.m).padStart(2, '0'), String(parsed.d).padStart(2, '0')].join('-')
+          : typeof dateValue === 'number' ? null : parseExcelDate(dateValue);
+        const qty = typeof qtyValue === 'number' ? qtyValue : Number(String(qtyValue ?? '').trim().replace(',', '.'));
+        if (!op || !line || !date || !sector || String(qtyValue ?? '').trim() === '' || !Number.isFinite(qty) || qty < 0) {
+          throw new Error('Linha ' + rowNumber + ' inválida: confira Data, Setor (' + sectorValue + '), OP, Linha e Programado.');
+        }
+        const add = (stepName: string) => steps.push({
+          id: 'direta:' + rowNumber + ':' + stepName,
+          op, linha: line, qtd_mf: qty, data_mf: date, stepName, calculatedDate: date, usedDate: date,
+        });
+        add(sector);
+        if (sector === 'Isolante') { add('Ferragem'); ferragem++; }
+      });
+      if (!steps.length) throw new Error('Nenhum registro válido após aplicar as regras de importação.');
+      // Só substitui a programação após validar o arquivo inteiro.
+      setRawOPs([]);
+      setCalculatedSteps(steps);
+      setSankhyaRows([]);
+      setValidationResults([]);
+      setSeriesRows([]);
+      setSeriesValidationResults([]);
+      setShowOnlyErrors(false);
+      setShowOnlyPartial(false);
+      setActiveTab('programacao');
+      setDirectImportFeedback(steps.length + ' registros importados de ' + file.name + ' (' + ferragem + ' de Ferragem gerados; ' + ignored + ' ignorados).');
+    } catch (error) {
+      setErrorInfo((error instanceof Error ? error.message : 'Não foi possível importar a programação.') + ' A programação anterior foi preservada.');
+    }
+  };
+
+  const handleEditDirectStep = (step: OPStep) => {
+    const date = window.prompt('Data programada (AAAA-MM-DD)', step.usedDate);
+    if (date === null) return;
+    const cleanDate = date.trim();
+    const parsedDate = parseExcelDate(cleanDate);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(cleanDate) || parsedDate !== cleanDate) {
+      setErrorInfo('Informe uma data válida no formato AAAA-MM-DD.');
+      return;
+    }
+    const qtyInput = window.prompt('Quantidade programada', String(step.qtd_mf));
+    if (qtyInput === null) return;
+    const qty = Number(qtyInput.trim().replace(',', '.'));
+    if (!qtyInput.trim() || !Number.isFinite(qty) || qty < 0) {
+      setErrorInfo('Informe uma quantidade válida, maior ou igual a zero.');
+      return;
+    }
+    const updated = calculatedSteps.map(item => item.id === step.id
+      ? { ...item, manualDate: cleanDate, usedDate: cleanDate, qtd_mf: qty }
+      : item);
+    setCalculatedSteps(updated);
+    setSeriesRows([]);
+    setSeriesValidationResults([]);
+    if (sankhyaRows.length > 0) buildValidationResults(sankhyaRows, updated);
+    setErrorInfo(null);
+  };
+
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -1334,6 +1453,7 @@ export default function App() {
         }
 
         setRawOPs(parsedOPs);
+        setDirectImportFeedback('');
         setCalculatedSteps([]);
         setSankhyaRows([]);
         setValidationResults([]);
@@ -1422,6 +1542,10 @@ export default function App() {
   };
 
   const handleGenerate = () => {
+    if (isDirectProgramming) {
+      setErrorInfo('A programação direta já está pronta. As datas originais não são recalculadas.');
+      return;
+    }
     if (rawOPs.length === 0) {
       setErrorInfo('Importe um arquivo Excel primeiro!');
       setTimeout(() => setErrorInfo(null), 3000);
@@ -1529,7 +1653,7 @@ export default function App() {
     return counts;
   }, [defaultSortedSteps]);
 
-  const getRowKey = (step: OPStep) => `${step.op}|${step.data_mf}|${step.usedDate}|${step.stepName}|${step.qtd_mf}|${step.linha}`;
+  const getRowKey = (step: OPStep) => step.id.startsWith('direta:') ? step.id : `${step.op}|${step.data_mf}|${step.usedDate}|${step.stepName}|${step.qtd_mf}|${step.linha}`;
 
   const copyValue = async (value: string | number, label: string, rowKey: string) => {
     const text = String(value);
@@ -1798,6 +1922,10 @@ const rowVisualInfo = useMemo(() => {
           >
             <Upload className="h-4 w-4 text-brand-accent" /> Importar Excel
           </button>
+          <input type="file" accept=".xlsx,.xls" className="hidden" ref={directFileInputRef} onChange={handleDirectFileUpload} />
+          <button type="button" onClick={() => directFileInputRef.current?.click()} className="ui-button ui-button-secondary" title="Importar Data, Setor, OP, Linha e Programado sem recalcular">
+            <Upload className="h-4 w-4 text-brand-accent" /> Importar Programação Pronta
+          </button>
           <input type="file" accept=".xlsx,.xls" className="hidden" ref={opStatusFileInputRef} onChange={handleOpStatusUpload} />
           <button type="button" onClick={() => opStatusFileInputRef.current?.click()} className="ui-button ui-button-secondary" title="Importar relatório de status das OPs">
             <FileSpreadsheet className="h-4 w-4 text-brand-accent" /> Status das OPs
@@ -1833,6 +1961,8 @@ const rowVisualInfo = useMemo(() => {
           <button 
             type="button"
             onClick={handleGenerate}
+            disabled={isDirectProgramming}
+            title={isDirectProgramming ? 'As datas da programação pronta não são recalculadas' : undefined}
             className="ui-button ui-button-primary col-span-2 sm:col-span-1"
           >
             <Zap className="h-4 w-4" /> Gerar Programação
@@ -1840,6 +1970,12 @@ const rowVisualInfo = useMemo(() => {
         </div>
         </div>
       </header>
+
+      {isDirectProgramming && (
+        <div role="status" className="border-b border-brand-border bg-brand-surface px-4 py-2 text-xs text-brand-soft">
+          {directImportFeedback || 'Programação pronta importada • datas do Excel preservadas. Use Editar na linha para ajustar data e quantidade.'}
+        </div>
+      )}
 
       {opStatusImportFeedback && (
         <div
@@ -2331,8 +2467,8 @@ const rowVisualInfo = useMemo(() => {
             ) : displayedSteps.length === 0 ? (
               <EmptyState
                 icon={rawOPs.length === 0 ? FileSpreadsheet : calculatedSteps.length === 0 ? CalendarIcon : SlidersHorizontal}
-                title={rawOPs.length === 0 ? 'Importe ordens para começar' : calculatedSteps.length === 0 ? 'Programação pronta para ser gerada' : 'Nenhuma etapa encontrada'}
-                description={rawOPs.length === 0 ? 'Importe um Excel com OP, linha, data de montagem final e quantidade.' : calculatedSteps.length === 0 ? 'Clique em Gerar Programação para calcular as etapas de produção.' : 'Revise os filtros aplicados ou a exibição de validações.'}
+                title={isDirectProgramming ? 'Nenhuma etapa encontrada' : rawOPs.length === 0 ? 'Importe ordens para começar' : calculatedSteps.length === 0 ? 'Programação pronta para ser gerada' : 'Nenhuma etapa encontrada'}
+                description={isDirectProgramming ? 'Revise os filtros aplicados ou a exibição de validações.' : rawOPs.length === 0 ? 'Importe um Excel com OP, linha, data de montagem final e quantidade.' : calculatedSteps.length === 0 ? 'Clique em Gerar Programação para calcular as etapas de produção.' : 'Revise os filtros aplicados ou a exibição de validações.'}
               />
             ) : (
               <div className="h-full p-3 sm:p-4">
@@ -2416,6 +2552,7 @@ const rowVisualInfo = useMemo(() => {
                         </td>
                         <td>
                           <span className="font-mono text-sm font-bold text-white">{step.qtd_mf}</span>
+                          {isDirectProgramming && <button type="button" onClick={() => handleEditDirectStep(step)} className="ml-2 text-xs text-brand-accent underline" title="Editar data e quantidade">Editar</button>}
                         </td>
                         <td className="text-[13px] font-medium text-white">
                           <div className="flex flex-col gap-1">
