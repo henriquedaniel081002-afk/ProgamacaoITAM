@@ -293,7 +293,7 @@ export default function App() {
   const [testMfDate, setTestMfDate] = useState('');
   const [testSteps, setTestSteps] = useState<OPStep[]>([]);
   const [copiedValue, setCopiedValue] = useState<string | null>(null);
-  const [activeTab, setActiveTab] = useState<'programacao' | 'dashboard' | 'validarSerie' | 'nucleoTri'>('programacao');
+  const [activeTab, setActiveTab] = useState<'programacao' | 'dashboard' | 'validarSerie' | 'nucleoTri' | 'incorreto'>('programacao');
   const [nucleoTriEntries, setNucleoTriEntries] = useState<NucleoTriEntry[]>(() => readStorage(STORAGE_KEYS.nucleoTriEntries, []));
   const [nucleoTriSource, setNucleoTriSource] = useState<string>(() => readStorage(STORAGE_KEYS.nucleoTriSource, ''));
   const [nucleoTriIgnored, setNucleoTriIgnored] = useState(0);
@@ -517,9 +517,7 @@ export default function App() {
       panelMap.set(key, direct && previous ? { ...previous, qtd_mf: previous.qtd_mf + step.qtd_mf } : step);
       directCounts.set(key, (directCounts.get(key) || 0) + 1);
     });
-    if (direct) {
-      systemRows = systemRows.filter(row => normalizeText(row.linha) !== 'TRIC' && normalizeSectorName(row.setor) !== 'Pintura Ferragem');
-    }
+    // O relatório Sankhya é conferido integralmente, inclusive atividades ausentes da base.
 
     const systemMap = new Map<string, SankhyaProgramRow[]>();
     const systemByOpSector = new Map<string, SankhyaProgramRow[]>();
@@ -611,11 +609,15 @@ export default function App() {
       }
     });
 
-    // Extras são exibidos somente no modal de validação. A agenda principal continua sendo a base do painel.
+    // A base é a referência: combinações extras e saldos excedentes são indevidos.
     systemMap.forEach((rows, key) => {
-      if (panelMap.has(key)) return;
+      const planned = direct ? panelMap.get(key)?.qtd_mf ?? 0 : stepsForValidation.filter(step => getValidationKey(step.op, step.usedDate, step.stepName) === key).reduce((sum, step) => sum + step.qtd_mf, 0);
+      const total = normalizeQty(rows.reduce((sum, row) => sum + row.qtd, 0));
+      const exists = panelMap.has(key);
+      const excess = normalizeQty(total - planned);
+      if (exists && excess <= 0) return;
       const first = rows[0];
-      results.push({ status: 'Extra', op: first.op, dataSistema: first.data, setor: first.setor, qtdSistema: first.qtd, linhaSistema: first.linha, observacao: rows.length > 1 ? 'Existe no Sankhya, não existe no painel e aparece ' + rows.length + 'x no relatório.' : 'Existe no Sankhya, mas não existe na programação calculada pelo painel.' });
+      results.push({ status: 'Extra', op: first.op, dataSistema: first.data, setor: first.setor, qtdPainel: planned, qtdSistema: total, linhaSistema: Array.from(new Set(rows.map(row => row.linha).filter(Boolean))).join(' / '), observacao: exists ? 'Quantidade excedente no Sankhya: ' + excess + ' peça(s). Base: ' + planned + '; Sankhya: ' + total + '.' : 'Programação indevida: OP, data e setor não existem na base. ' + rows.length + ' registro(s) no Sankhya.' });
     });
 
     const applyPartialStatusByOpSector = (items: ValidationResult[]) => {
@@ -1376,7 +1378,7 @@ export default function App() {
         if ([dateValue, sectorValue, opValue, lineValue, qtyValue].every(value => String(value ?? '').trim() === '')) return;
         const line = String(lineValue ?? '').trim().toUpperCase();
         const normalizedSector = normalizeText(sectorValue);
-        if (normalizeText(line) === 'TRIC' || normalizedSector === 'PINTURAFERRAGEM' || normalizedSector === 'FERRAGEM') {
+        if (normalizedSector === 'PINTURAFERRAGEM' || normalizedSector === 'FERRAGEM') {
           ignored++;
           return;
         }
@@ -1866,6 +1868,16 @@ export default function App() {
   );
 
   
+  const incorrectRows = useMemo(() => validationResults.filter(item => item.status === 'Extra' && (!filters.op || item.op.includes(filters.op)) && (!filters.dateStart || (item.dataSistema || '') >= filters.dateStart) && (!filters.dateEnd || (item.dataSistema || '') <= filters.dateEnd) && (!filters.sector || normalizeSectorName(item.setor) === normalizeSectorName(filters.sector)) && (!filters.linha || (item.linhaSistema || '').split(' / ').includes(filters.linha)) && (!filters.opStatus || opStatuses[normalizeOp(item.op)] === filters.opStatus)), [validationResults, filters, opStatuses]);
+  const exportIncorrectRows = () => {
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(incorrectRows.map(item => ({
+      OP: item.op, Data: formatToBRLDate(item.dataSistema || ''), Setor: item.setor, Linha: item.linhaSistema || '',
+      'Qtd. Base': item.qtdPainel || 0, 'Qtd. Sankhya': item.qtdSistema || 0, 'Qtd. Indevida': Math.max(0, (item.qtdSistema || 0) - (item.qtdPainel || 0)), Observação: item.observacao
+    }))), 'Programado incorreto');
+    XLSX.writeFile(wb, 'Programado_incorreto_Sankhya.xlsx');
+  };
+
   const dashboardStats = useMemo(() => {
     const grouped = new Map<string, DashboardGroupStats>();
 
@@ -1881,8 +1893,13 @@ export default function App() {
       grouped.get(group)![bucket] += 1;
     });
 
+    incorrectRows.forEach(item => {
+      const group = getSectorGroupLabel(item.setor);
+      if (!grouped.has(group)) grouped.set(group, createEmptyDashboardStats());
+      grouped.get(group)!.divergente += 1;
+    });
     return Array.from(grouped.entries()).map(([group, stats]) => ({ group, stats }));
-  }, [displayedSteps, validationResults, sankhyaRows.length]);
+  }, [displayedSteps, validationResults, sankhyaRows.length, incorrectRows]);
 
 const rowVisualInfo = useMemo(() => {
     const groupSequence = new Map<string, number>();
@@ -2084,7 +2101,7 @@ const rowVisualInfo = useMemo(() => {
 
         <section className="flex min-w-0 flex-1 flex-col overflow-hidden">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-brand-border bg-brand-panel/55 px-3 py-2 sm:px-4">
-            <div role="tablist" aria-label="Visualização da programação" className="flex items-center gap-1 rounded-xl border border-brand-border bg-brand-panel p-1">
+            <div role="tablist" aria-label="Visualização da programação" className="flex flex-wrap items-center gap-1 rounded-xl border border-brand-border bg-brand-panel p-1">
               <button type="button" role="tab" aria-selected={activeTab === 'programacao'} onClick={() => setActiveTab('programacao')} className={`tab-button flex items-center gap-2 rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors ${activeTab === 'programacao' ? 'bg-brand-accent text-black' : 'text-brand-soft hover:bg-brand-surface hover:text-white'}`}>
                 <List className="h-4 w-4" /> Programação
               </button>
@@ -2096,6 +2113,10 @@ const rowVisualInfo = useMemo(() => {
               </button>
               <button type="button" role="tab" aria-selected={activeTab === 'nucleoTri'} onClick={() => setActiveTab('nucleoTri')} className={`tab-button flex items-center gap-2 rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors ${activeTab === 'nucleoTri' ? 'bg-brand-accent text-black' : 'text-brand-soft hover:bg-brand-surface hover:text-white'}`}>
                 <Factory className="h-4 w-4" /> Núcleo TRI
+              </button>
+              <button type="button" role="tab" aria-selected={activeTab === 'incorreto'} onClick={() => setActiveTab('incorreto')} className={`tab-button flex items-center gap-2 rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors ${activeTab === 'incorreto' ? 'bg-brand-accent text-black' : 'text-brand-soft hover:bg-brand-surface hover:text-white'}`}>
+                Programado incorreto (Sankhya)
+                <span className="rounded-full bg-red-500/20 px-2 py-0.5 text-red-300">{validationResults.filter(item => item.status === 'Extra').length}</span>
               </button>
             </div>
 
@@ -2152,7 +2173,7 @@ const rowVisualInfo = useMemo(() => {
               </div>
             </div>
           )}
-          {activeTab !== 'nucleoTri' && <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-brand-border px-3 py-2 sm:px-4">
+          {activeTab !== 'nucleoTri' && activeTab !== 'incorreto' && <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-brand-border px-3 py-2 sm:px-4">
             <div>
               <p className="text-[10px] font-bold uppercase tracking-[0.24em] text-brand-muted">Agenda de produção</p>
               <p className="mt-1 text-xs text-brand-soft">
@@ -2392,8 +2413,39 @@ const rowVisualInfo = useMemo(() => {
                   </div>
                 </div>
               </div>
+            ) : activeTab === 'incorreto' ? (
+              <div className="flex h-full flex-col overflow-hidden">
+                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-brand-border bg-brand-panel/35 p-4">
+                  <div>
+                    <h2 className="text-sm font-bold text-white">Programado incorreto (Sankhya)</h2>
+                    <p className="mt-1 text-xs text-brand-muted">Programações ausentes da base ou com quantidade excedente. {incorrectRows.length} ocorrência(s) • {incorrectRows.reduce((sum, item) => sum + Math.max(0, (item.qtdSistema || 0) - (item.qtdPainel || 0)), 0)} peça(s) indevidas.</p>
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    <button type="button" className="ui-button ui-button-secondary" onClick={openValidationModal}><FileCheck2 className="h-4 w-4" /> Validar Sankhya</button>
+                    <button type="button" className="ui-button ui-button-secondary disabled:opacity-40" disabled={!incorrectRows.length} onClick={exportIncorrectRows}><FileDown className="h-4 w-4" /> Exportar Excel</button>
+                  </div>
+                </div>
+                {incorrectRows.length === 0 ? (
+                  <EmptyState icon={FileCheck2} title={sankhyaRows.length ? 'Nenhuma programação indevida nos filtros atuais' : 'Importe o relatório do Sankhya'} description={sankhyaRows.length ? 'Revise os filtros para conferir todos os registros.' : 'Use Validar Sankhya após importar a base de programação.'} />
+                ) : (
+                  <div className="min-h-0 flex-1 overflow-auto p-3">
+                    <table className="w-full min-w-[980px] border-collapse text-left text-xs">
+                      <thead className="sticky top-0 bg-brand-panel text-brand-muted"><tr>{['OP','Data Sankhya','Setor','Linha','Qtd. base','Qtd. Sankhya','Qtd. indevida','Observação'].map(label => <th key={label} className="p-3">{label}</th>)}</tr></thead>
+                      <tbody>{incorrectRows.map((item, index) => (
+                        <tr key={index} className="border-b border-brand-border text-white">
+                          <td className="p-3 font-mono text-brand-accent">{item.op} <button type="button" className="ui-icon-button" onClick={() => copyValue(item.op, 'OP', 'incorreto:' + index)} title="Copiar OP"><Copy className="h-4 w-4" /></button></td>
+                          <td className="p-3">{formatToBRLDate(item.dataSistema || '')} <button type="button" className="ui-icon-button" onClick={() => copyValue(formatToBRLDate(item.dataSistema || ''), 'DATA', 'incorreto:' + index)} title="Copiar data"><Copy className="h-4 w-4" /></button></td>
+                          <td className="p-3">{item.setor}</td><td className="p-3">{item.linhaSistema || '-'}</td>
+                          <td className="p-3">{item.qtdPainel || 0}</td><td className="p-3">{item.qtdSistema || 0}</td>
+                          <td className="p-3 font-bold text-red-300">{Math.max(0, (item.qtdSistema || 0) - (item.qtdPainel || 0))}</td><td className="p-3 text-brand-soft">{item.observacao}</td>
+                        </tr>
+                      ))}</tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
             ) : activeTab === 'dashboard' ? (
-              displayedSteps.length === 0 ? (
+              displayedSteps.length === 0 && incorrectRows.length === 0 ? (
                 <EmptyState
                   icon={BarChart3}
                   title="Dashboard sem dados para exibir"
@@ -2770,7 +2822,7 @@ const rowVisualInfo = useMemo(() => {
                   <StatusBadge status="Não programado" count={validationCounts['Não programado'] || 0} />
                   <StatusBadge status="Data divergente" count={validationCounts['Data divergente'] || 0} />
                   <StatusBadge status="Quantidade divergente" count={validationCounts['Quantidade divergente'] || 0} />
-                  <StatusBadge status="Extra" count={validationCounts.Extra || 0} />
+                  <button type="button" onClick={() => { setIsValidationModalOpen(false); setActiveTab('incorreto'); }} className="rounded-lg border border-red-400/30 bg-red-400/10 px-3 py-1 text-xs font-semibold text-red-300">Programado incorreto: {validationCounts.Extra || 0}</button>
                   <StatusBadge status="Duplicado" count={validationCounts.Duplicado || 0} />
                 </div>
                 <div className="flex flex-wrap gap-2">
