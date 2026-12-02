@@ -241,6 +241,27 @@ const applyOptionalStepsConfig = (steps: OPStep[], config: OptionalStepsConfig) 
     return true;
   });
 
+const consolidateDirectSteps = (steps: OPStep[]): OPStep[] => {
+  const grouped = new Map<string, OPStep>();
+  const result: OPStep[] = [];
+  for (const step of steps) {
+    if (!step.id.startsWith('direta:')) {
+      result.push(step);
+      continue;
+    }
+    const key = JSON.stringify([step.op, step.usedDate, step.stepName, step.linha.trim().toUpperCase()]);
+    const previous = grouped.get(key);
+    if (previous) {
+      previous.qtd_mf += step.qtd_mf;
+    } else {
+      const copy = { ...step };
+      grouped.set(key, copy);
+      result.push(copy);
+    }
+  }
+  return result;
+};
+
 export default function App() {
   const [validDaysConfig, setValidDaysConfig] = useState<ValidDaysConfig>(() =>
     readStorage(STORAGE_KEYS.validDaysConfig, DEFAULT_VALID_DAYS_CONFIG)
@@ -263,7 +284,7 @@ export default function App() {
   const [calculatedSteps, setCalculatedSteps] = useState<OPStep[]>(() => {
     const saved = readStorage<OPStep[]>(STORAGE_KEYS.calculatedSteps, []);
     return saved.some(step => step.id.startsWith('direta:'))
-      ? saved
+      ? consolidateDirectSteps(saved)
       : applyOptionalStepsConfig(saved.filter(step => shouldIncludeProductionStep(step.linha, step.stepName)), optionalStepsConfig);
   });
   const isDirectProgramming = calculatedSteps.some(step => step.id.startsWith('direta:'));
@@ -569,7 +590,7 @@ export default function App() {
 
       const exactQtyMatches = exactMatches.filter(match => normalizeQty(match.qtd) === qtdPainel);
 
-      if (direct && (directCounts.get(exactKey) || 0) > 1 && exactMatches.length > 0) {
+      if (direct && exactMatches.length > 0 && ((directCounts.get(exactKey) || 0) > 1 || (exactMatches.length > 1 && exactQtyMatches.length < 2))) {
         const total = normalizeQty(exactMatches.reduce((sum, row) => sum + row.qtd, 0));
         const match = exactMatches[0];
         results.push({ status: total === qtdPainel ? 'OK' : 'Quantidade divergente', op: panelStep.op, dataPainel: panelStep.usedDate, dataSistema: match.data, setor: panelStep.stepName, qtdPainel: panelStep.qtd_mf, qtdSistema: total, linhaPainel: panelStep.linha, linhaSistema: match.linha, observacao: 'Conferência da soma dos registros da mesma OP, data e setor. Painel: ' + qtdPainel + '; Sankhya: ' + total + '.' });
@@ -693,6 +714,14 @@ export default function App() {
 
     setValidationResults(results);
   };
+
+  // Atualiza a conferência salva ao abrir uma programação pronta já existente.
+  // Não altera o relatório Sankhya nem as regras da importação tradicional.
+  useEffect(() => {
+    if (isDirectProgramming && sankhyaRows.length > 0) {
+      buildValidationResults(sankhyaRows, calculatedSteps);
+    }
+  }, []);
 
   const handleValidationFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -1373,8 +1402,9 @@ export default function App() {
       });
       if (!steps.length) throw new Error('Nenhum registro válido após aplicar as regras de importação.');
       // Só substitui a programação após validar o arquivo inteiro.
+      const consolidatedSteps = consolidateDirectSteps(steps);
       setRawOPs([]);
-      setCalculatedSteps(steps);
+      setCalculatedSteps(consolidatedSteps);
       setSankhyaRows([]);
       setValidationResults([]);
       setSeriesRows([]);
@@ -1382,7 +1412,7 @@ export default function App() {
       setShowOnlyErrors(false);
       setShowOnlyPartial(false);
       setActiveTab('programacao');
-      setDirectImportFeedback(steps.length + ' registros importados de ' + file.name + ' (' + ferragem + ' de Ferragem gerados; ' + ignored + ' ignorados).');
+      setDirectImportFeedback(consolidatedSteps.length + ' registros importados de ' + file.name + ' (' + (steps.length - consolidatedSteps.length) + ' linhas consolidadas; ' + ferragem + ' registros de Ferragem gerados antes da consolidação; ' + ignored + ' ignorados).');
     } catch (error) {
       setErrorInfo((error instanceof Error ? error.message : 'Não foi possível importar a programação.') + ' A programação anterior foi preservada.');
     }
@@ -1397,9 +1427,9 @@ export default function App() {
       setErrorInfo('Informe uma data válida no formato AAAA-MM-DD.');
       return;
     }
-    const updated = calculatedSteps.map(item => item.id === step.id
+    const updated = consolidateDirectSteps(calculatedSteps.map(item => item.id === step.id
       ? { ...item, manualDate: cleanDate, usedDate: cleanDate }
-      : item);
+      : item));
     setCalculatedSteps(updated);
     setSeriesRows([]);
     setSeriesValidationResults([]);
